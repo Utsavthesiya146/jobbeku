@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Android build & local config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+android/capacitor-cordova-android-plugins/build/
+
+# iOS Pods & build
+ios/App/Pods/
+ios/App/build/
+ios/App/*.xcarchive
+ios/App/*.ipa
+ios/App/DerivedData/
+
+# Secrets, Keystores & Certificates (NEVER commit to public repo)
+*.jks
+*.keystore
+*.p12
+*.p8
+*.cer
+*.csr
+*.key
+*.pem
+*.mobileprovision
+p12_base64.txt
+release_ready_files/
+
+# OS files
+.DS_Store
+Thumbs.db

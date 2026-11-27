@@ -1,0 +1,219 @@
+name: Build iOS & Upload to TestFlight
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-upload-testflight:
+    runs-on: macos-15
+    env:
+      TEAM_ID: VX698YBG86
+      BUNDLE_ID: com.jobbeku.app
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Sync iOS Project with Capacitor
+        run: npx cap sync ios
+
+      - name: Install CocoaPods Dependencies
+        run: |
+          cd ios/App
+          pod install
+
+      - name: Check TestFlight Signing Secrets
+        id: check_secrets
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          API_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          P12_B64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          P12_PASS: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          if [ -n "$KEY_ID" ] && [ -n "$ISSUER_ID" ] && [ -n "$API_KEY" ] && [ -n "$P12_B64" ] && [ -n "$P12_PASS" ] && [ -n "$PROFILE_B64" ]; then
+            echo "ready=true" >> $GITHUB_OUTPUT
+            echo "All TestFlight secrets are configured. Proceeding with signed TestFlight build & upload."
+          else
+            echo "ready=false" >> $GITHUB_OUTPUT
+            echo "TestFlight secrets not yet configured. Running unsigned build verification only."
+          fi
+
+      # ========================================================================
+      # PATH A: SIGNED BUILD + DIRECT UPLOAD TO TESTFLIGHT
+      # ========================================================================
+      - name: Install Apple Distribution Certificate & Provisioning Profile
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          P12_B64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          P12_PASS: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          echo "$P12_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/dist_cert.p12"
+          security import "$RUNNER_TEMP/dist_cert.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROFILE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/app.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")
+
+          cp "$RUNNER_TEMP/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          echo "PROFILE_UUID=$PROFILE_UUID" >> $GITHUB_ENV
+          echo "PROFILE_NAME=$PROFILE_NAME" >> $GITHUB_ENV
+          echo "Installed Provisioning Profile: $PROFILE_NAME ($PROFILE_UUID)"
+
+      - name: Configure Xcode Target Signing & Increment Build Number
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          ruby -e '
+            require "xcodeproj"
+            proj = Xcodeproj::Project.open("ios/App/App.xcodeproj")
+            target = proj.targets.find { |t| t.name == "App" }
+            target.build_configurations.each do |config|
+              config.build_settings["DEVELOPMENT_TEAM"] = ENV["TEAM_ID"]
+              config.build_settings["PRODUCT_BUNDLE_IDENTIFIER"] = ENV["BUNDLE_ID"]
+              config.build_settings["CURRENT_PROJECT_VERSION"] = ENV["BUILD_NUMBER"]
+              if config.name == "Release"
+                config.build_settings["CODE_SIGN_STYLE"] = "Manual"
+                config.build_settings["CODE_SIGN_IDENTITY"] = "Apple Distribution"
+                config.build_settings["PROVISIONING_PROFILE_SPECIFIER"] = ENV["PROFILE_UUID"]
+              end
+            end
+            proj.save
+          '
+
+      - name: Archive Signed iOS App
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Jobbeku.xcarchive" \
+            archive
+
+      - name: Export Signed App Store IPA
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          cat <<EOF > "$RUNNER_TEMP/ExportOptions.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+            <key>uploadSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Jobbeku.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Upload IPA Directly to TestFlight
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          API_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+
+          if echo "$API_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf "%s\n" "$API_KEY" > "$KEY_FILE"
+          else
+            echo "$API_KEY" | tr -d '\r\n ' | base64 --decode > "$KEY_FILE"
+          fi
+          chmod 600 "$KEY_FILE"
+
+          IPA_FILE=$(find "$RUNNER_TEMP/export" -name "*.ipa" | head -n 1)
+          echo "Uploading $IPA_FILE to TestFlight..."
+
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_FILE" \
+            --apiKey "$KEY_ID" \
+            --apiIssuer "$ISSUER_ID" \
+            --verbose
+
+      - name: Upload Signed IPA Artifact
+        if: steps.check_secrets.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jobbeku-TestFlight-Signed-IPA
+          path: ${{ runner.temp }}/export/*.ipa
+
+      - name: Cleanup Keychain & Keys
+        if: always() && steps.check_secrets.outputs.ready == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          rm -rf "$HOME/.appstoreconnect/private_keys" "$RUNNER_TEMP/dist_cert.p12" "$RUNNER_TEMP/app.mobileprovision" || true
+
+      # ========================================================================
+      # PATH B: UNSIGNED FALLBACK BUILD (WHEN TESTFLIGHT SECRETS ARE NOT SET)
+      # ========================================================================
+      - name: Build Unsigned iOS Archive (Verification)
+        if: steps.check_secrets.outputs.ready != 'true'
+        run: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App-unsigned.xcarchive" \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -r "$RUNNER_TEMP/App-unsigned.xcarchive/Products/Applications/App.app" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -r Jobbeku-iOS-unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA Artifact
+        if: steps.check_secrets.outputs.ready != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jobbeku-iOS-Unsigned-IPA
+          path: ${{ runner.temp }}/Jobbeku-iOS-unsigned.ipa

@@ -1,0 +1,31 @@
+{
+  "appId": "com.jobbeku.app",
+  "appName": "Jobbeku",
+  "webDir": "www",
+  "server": {
+    "url": "https://jobbeku.com",
+    "cleartext": false,
+    "allowNavigation": [
+      "jobbeku.com",
+      "*.jobbeku.com"
+    ]
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 2500,
+      "launchAutoHide": true,
+      "backgroundColor": "#0a1f45",
+      "androidSplashResourceName": "splash",
+      "androidScaleType": "CENTER_CROP",
+      "showSpinner": true,
+      "androidSpinnerStyle": "large",
+      "iosSpinnerStyle": "small",
+      "spinnerColor": "#ffc108"
+    },
+    "StatusBar": {
+      "overlaysWebView": false,
+      "style": "LIGHT",
+      "backgroundColor": "#FFFFFF"
+    }
+  }
+}
