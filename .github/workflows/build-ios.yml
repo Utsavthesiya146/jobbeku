@@ -3,6 +3,8 @@ name: Build iOS & Upload to TestFlight
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - '.github/workflows/build-ios-simulator.yml'
   workflow_dispatch:
 
 jobs:
