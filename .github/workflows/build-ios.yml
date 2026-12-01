@@ -5,6 +5,7 @@ on:
     branches: [ main, master ]
     paths-ignore:
       - '.github/workflows/build-ios-simulator.yml'
+      - 'android/**'
   workflow_dispatch:
 
 jobs:
